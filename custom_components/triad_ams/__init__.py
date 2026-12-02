@@ -7,10 +7,8 @@ from typing import TYPE_CHECKING
 
 import voluptuous as vol
 from homeassistant.components.media_player import DOMAIN as MEDIA_PLAYER_DOMAIN
-from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
-from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import service
 
 if TYPE_CHECKING:
@@ -171,20 +169,6 @@ async def async_migrate_entry(hass: HomeAssistant, config_entry: ConfigEntry) ->
     return True
 
 
-@callback
-def _async_set_device_firmware(
-    hass: HomeAssistant, entry: ConfigEntry, version: object
-) -> None:
-    """Record the amplifier firmware version on the existing device entry."""
-    if not isinstance(version, str) or not version:
-        return
-    device_registry = dr.async_get(hass)
-    identifier = (DOMAIN, entry.entry_id)
-    for device in dr.async_entries_for_config_entry(device_registry, entry.entry_id):
-        if identifier in device.identifiers and device.sw_version != version:
-            device_registry.async_update_device(device.id, sw_version=version)
-
-
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Triad AMS from a config entry."""
     # First-load migration (no entry version bump): populate newly added
@@ -219,17 +203,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         _LOGGER.exception("Failed to start TriadCoordinator")
     # Reload entities automatically when options change
     entry.async_on_unload(entry.add_update_listener(_update_listener))
-    # Report the amplifier firmware version on the device page once the
-    # coordinator's background query answers (once per connection).
-
-    @callback
-    def _firmware_updated(version: str) -> None:
-        _async_set_device_firmware(hass, entry, version)
-
-    entry.async_on_unload(coordinator.add_firmware_listener(_firmware_updated))
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-    # Cover the case where the answer arrived before the device was registered.
-    _async_set_device_firmware(hass, entry, coordinator.firmware_version)
 
     # Set up repair issues (Gold requirement)
     await repairs.async_setup_entry(hass, entry)
