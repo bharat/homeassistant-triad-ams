@@ -14,6 +14,11 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 
+# Internal marker: the simulated device stays silent for this command.
+_NO_REPLY = "\x00no-reply"
+# Internal marker: the firmware reply is sent later (see firmware_mode).
+_FIRMWARE_LATER = "\x00firmware-later"
+
 
 class TriadAmsSimulator:
     """Simulates a Triad AMS device over TCP."""
@@ -48,6 +53,33 @@ class TriadAmsSimulator:
         self._sources: dict[int, int | None] = dict.fromkeys(range(1, output_count + 1))
         self._zones: dict[int, bool] = {1: False, 2: False, 3: False}
 
+        # Reply to the firmware version query (FF 55 03 06 65). Tests may set
+        # this to "" for an empty frame, or to None to send no reply at all
+        # (firmware that ignores the query).
+        self.firmware_response: str | None = "Fw version : V1.05.74"
+        # When the reply is sent (issue #230: a live AMS-8 answers late):
+        #   "immediate": straight away, like every other command
+        #   "delayed":   on its own, firmware_delay seconds after the query
+        #   "before_next": held back, then sent as a separate write just
+        #                  before the reply to the next command
+        #   "bundled":   held back, then sent in the same write as the reply
+        #                to the next command
+        #   "instead_of_next": held back, then sent in place of the reply to
+        #                the next command, which gets no answer of its own
+        self.firmware_mode: str = "immediate"
+        self.firmware_delay: float = 0.0
+        self._firmware_held = False
+        self._late_tasks: set[asyncio.Task] = set()
+        # Number of firmware version queries received (all connections)
+        self.firmware_queries = 0
+        # Every command received, with the loop time it arrived, and the loop
+        # time the delayed firmware reply was written (None until then).
+        # Tests use these to prove the client stayed silent while it waited.
+        self.command_log: list[tuple[float, bytes]] = []
+        self.firmware_reply_sent_at: float | None = None
+        # Number of client connections accepted (reconnect detection)
+        self.connections = 0
+
         self._server: asyncio.Server | None = None
         self._running = False
 
@@ -64,6 +96,8 @@ class TriadAmsSimulator:
     async def stop(self) -> None:
         """Stop the simulator server."""
         self._running = False
+        for task in list(self._late_tasks):
+            task.cancel()
         if self._server:
             self._server.close()
             await self._server.wait_closed()
@@ -87,6 +121,10 @@ class TriadAmsSimulator:
 
     def _get_command_length(self, header_hex: str) -> int | None:
         """Determine command length based on header."""
+        if header_hex == "FF55030665":
+            # Firmware version query: a complete 5-byte frame (the length
+            # byte says 03 but only two payload bytes follow).
+            return 5
         if header_hex.startswith("FF550303"):
             return 6
         if header_hex.startswith("FF550403"):
@@ -129,12 +167,47 @@ class TriadAmsSimulator:
             _LOGGER.debug("Error reading unknown command: %s", e)
             return None
 
-    async def _send_response(self, writer: asyncio.StreamWriter, response: str) -> None:
-        """Send response to client."""
-        _LOGGER.debug("Sending response: %s", response)
+    def _frame(self, response: str) -> bytes:
+        """Encode a response as the device frames it (NUL end, optional pad)."""
         payload = response.encode() + b"\x00"
         if self.frame_size is not None:
             payload = payload.ljust(self.frame_size, b"\x00")
+        return payload
+
+    async def _send_firmware_late(self, writer: asyncio.StreamWriter) -> None:
+        """Send the firmware reply on its own after firmware_delay seconds."""
+        await asyncio.sleep(self.firmware_delay)
+        with contextlib.suppress(OSError):
+            self.firmware_reply_sent_at = asyncio.get_running_loop().time()
+            writer.write(self._frame(self.firmware_response or " "))
+            await writer.drain()
+
+    async def _send_response(self, writer: asyncio.StreamWriter, response: str) -> None:
+        """Send response to client."""
+        if response == _NO_REPLY:
+            _LOGGER.debug("Sending no response")
+            return
+        if response == _FIRMWARE_LATER:
+            if self.firmware_mode == "delayed":
+                task = asyncio.create_task(self._send_firmware_late(writer))
+                self._late_tasks.add(task)
+                task.add_done_callback(self._late_tasks.discard)
+            else:
+                self._firmware_held = True
+            return
+        _LOGGER.debug("Sending response: %s", response)
+        payload = self._frame(response)
+        if self._firmware_held:
+            self._firmware_held = False
+            firmware = self._frame(self.firmware_response or " ")
+            if self.firmware_mode == "bundled":
+                payload = firmware + payload
+            elif self.firmware_mode == "instead_of_next":
+                payload = firmware
+            else:
+                writer.write(firmware)
+                await writer.drain()
+                await asyncio.sleep(0.02)
         writer.write(payload)
         await writer.drain()
         _LOGGER.debug("Response sent")
@@ -204,6 +277,8 @@ class TriadAmsSimulator:
     ) -> None:
         """Handle a client connection."""
         _LOGGER.debug("Client connected")
+        self.connections += 1
+        self._firmware_held = False
         try:
             await self._handle_command_loop(reader, writer)
         except Exception:
@@ -336,13 +411,29 @@ class TriadAmsSimulator:
         self._zones[zone] = False
         return "Max Volume : 0x64"
 
+    def _handle_firmware_query(self) -> str:
+        """Handle the read-only firmware version query."""
+        self.firmware_queries += 1
+        if self.firmware_response is None:
+            return _NO_REPLY
+        if self.firmware_mode != "immediate":
+            return _FIRMWARE_LATER
+        # A lone space decodes to an empty frame on the client side.
+        return self.firmware_response or " "
+
     def _process_command(self, command: bytes) -> str:
         """Process a command and return response using dispatcher pattern."""
+        self.command_log.append((asyncio.get_running_loop().time(), bytes(command)))
         if len(command) < 5:
             return "command error"
 
         header = command[0:5].hex().upper()
         cmd_len = len(command)
+
+        # Firmware version query: the only 5-byte frame, so it is handled
+        # before the matchers below (which index into longer frames).
+        if header == "FF55030665" and cmd_len == 5:
+            return self._handle_firmware_query()
 
         # Command matchers: (header, length, optional_byte_check, handler)
         # Most specific matches first
