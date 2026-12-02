@@ -124,6 +124,17 @@ Linkwitz-Riley 12/24/48 dB/Oct.
 | Power status | `FF 55 03 01 01 F5` | `Get Power status : Working` |
 | Power on / off | `FF 55 02 01 01 / 02` | (off requires physical reboot!) |
 
+The firmware version query really is a five-byte frame: the length byte
+says `03` but only two payload bytes (`06 65`) follow. This is a vendor
+quirk confirmed in the packet captures, not a truncated capture.
+
+The integration sends this query once per TCP connection, in the background
+through the paced command queue, and stores the parsed version (`V` followed
+by digits and dots) as the device's `sw_version`. It is treated as optional:
+an unexpected, empty or `command error` reply, a reply that cannot be parsed,
+or no reply within 2 seconds is logged at debug level and the version is left
+unset. None of those close the connection or mark the device unavailable.
+
 ## Timing notes (observed)
 
 - Minimum inter-command delay: 25 ms (the integration uses 150 ms).

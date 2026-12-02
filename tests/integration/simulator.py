@@ -14,6 +14,9 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 
+# Internal marker: the simulated device stays silent for this command.
+_NO_REPLY = "\x00no-reply"
+
 
 class TriadAmsSimulator:
     """Simulates a Triad AMS device over TCP."""
@@ -47,6 +50,13 @@ class TriadAmsSimulator:
         self._mutes: dict[int, bool] = dict.fromkeys(range(1, output_count + 1), False)
         self._sources: dict[int, int | None] = dict.fromkeys(range(1, output_count + 1))
         self._zones: dict[int, bool] = {1: False, 2: False, 3: False}
+
+        # Reply to the firmware version query (FF 55 03 06 65). Tests may set
+        # this to "" for an empty frame, or to None to send no reply at all
+        # (firmware that ignores the query).
+        self.firmware_response: str | None = "Fw version : V1.0054"
+        # Number of firmware version queries received (all connections)
+        self.firmware_queries = 0
 
         self._server: asyncio.Server | None = None
         self._running = False
@@ -87,6 +97,10 @@ class TriadAmsSimulator:
 
     def _get_command_length(self, header_hex: str) -> int | None:
         """Determine command length based on header."""
+        if header_hex == "FF55030665":
+            # Firmware version query: a complete 5-byte frame (the length
+            # byte says 03 but only two payload bytes follow).
+            return 5
         if header_hex.startswith("FF550303"):
             return 6
         if header_hex.startswith("FF550403"):
@@ -131,6 +145,9 @@ class TriadAmsSimulator:
 
     async def _send_response(self, writer: asyncio.StreamWriter, response: str) -> None:
         """Send response to client."""
+        if response == _NO_REPLY:
+            _LOGGER.debug("Sending no response")
+            return
         _LOGGER.debug("Sending response: %s", response)
         payload = response.encode() + b"\x00"
         if self.frame_size is not None:
@@ -336,6 +353,14 @@ class TriadAmsSimulator:
         self._zones[zone] = False
         return "Max Volume : 0x64"
 
+    def _handle_firmware_query(self) -> str:
+        """Handle the read-only firmware version query."""
+        self.firmware_queries += 1
+        if self.firmware_response is None:
+            return _NO_REPLY
+        # A lone space decodes to an empty frame on the client side.
+        return self.firmware_response or " "
+
     def _process_command(self, command: bytes) -> str:
         """Process a command and return response using dispatcher pattern."""
         if len(command) < 5:
@@ -343,6 +368,11 @@ class TriadAmsSimulator:
 
         header = command[0:5].hex().upper()
         cmd_len = len(command)
+
+        # Firmware version query: the only 5-byte frame, so it is handled
+        # before the matchers below (which index into longer frames).
+        if header == "FF55030665" and cmd_len == 5:
+            return self._handle_firmware_query()
 
         # Command matchers: (header, length, optional_byte_check, handler)
         # Most specific matches first

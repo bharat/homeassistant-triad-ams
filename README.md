@@ -32,6 +32,9 @@ Features
 - Service-based routing
   - `triad_ams.turn_on_with_source` for "route the input feeding entity X to zone Y" automations
   - `triad_ams.set_route` for direct `(output, input)` routing without involving HA entities (use `input: 0` to disconnect)
+- Firmware version on the device page
+  - Reads the amplifier firmware version (for example `V1.0054`) once per connection and shows it under Settings > Devices; it is also included in the diagnostics download
+  - Read-only and optional: if a firmware revision does not answer the query, the field is simply left empty
 - Safe device handling
   - Serialized command writes
   - Trigger zone on when the first output is routed; off when the last output disconnects
