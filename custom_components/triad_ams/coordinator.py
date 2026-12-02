@@ -95,6 +95,12 @@ class TriadCoordinator:
         )
         # Track input link unsubscribe functions for cleanup
         self._input_link_unsubs: list[Callable[[], None]] = []
+        # Firmware version reported by the device (None until a query succeeds)
+        self._firmware_version: str | None = None
+        self._firmware_listeners: list[Callable[[str], None]] = []
+        # Connection generation (TriadConnection.connect_count) for which the
+        # once-per-connection firmware query has already been queued.
+        self._firmware_generation: int | None = None
 
     @property
     def input_link_unsubs(self) -> list[Callable[[], None]]:
@@ -125,6 +131,78 @@ class TriadCoordinator:
     def is_available(self) -> bool:
         """Return True if the coordinator is available (connected to device)."""
         return self._available
+
+    @property
+    def firmware_version(self) -> str | None:
+        """Return the device firmware version (e.g. "V1.0054"), if known."""
+        return self._firmware_version
+
+    def add_firmware_listener(
+        self, callback: Callable[[str], None]
+    ) -> Callable[[], None]:
+        """
+        Register a callback invoked when the firmware version becomes known.
+
+        Returns an unsubscribe function.
+        """
+        self._firmware_listeners.append(callback)
+
+        def _unsub() -> None:
+            with contextlib.suppress(ValueError):
+                self._firmware_listeners.remove(callback)
+
+        return _unsub
+
+    def _maybe_queue_firmware_query(self) -> None:
+        """
+        Queue the read-only firmware query once per device connection.
+
+        Called by the worker right after the connection is known to be up.
+        The query is appended to the normal paced queue, so it runs in the
+        background behind whatever is already waiting and nothing awaits it.
+        """
+        generation = getattr(self._conn, "connect_count", None)
+        if not isinstance(generation, int) or generation == self._firmware_generation:
+            return
+        self._firmware_generation = generation
+
+        async def _op(c: TriadConnection) -> None:
+            if c.connect_count != generation:
+                # The connection was replaced while this sat in the queue; the
+                # new connection has queued its own query.
+                return
+            try:
+                version = await c.get_firmware_version()
+            except (OSError, asyncio.IncompleteReadError) as exc:
+                # An informational query must never be the reason the worker
+                # drops the connection or marks the device unavailable. If
+                # the transport really is dead, the next real command finds
+                # out and takes the normal reconnect path.
+                _LOGGER.debug("Firmware version query failed: %s", exc)
+                return
+            self._record_firmware_version(version)
+
+        future: asyncio.Future = asyncio.get_running_loop().create_future()
+        future.add_done_callback(self._discard_background_result)
+        self._queue.put_nowait(_Command(op=_op, future=future))
+
+    @staticmethod
+    def _discard_background_result(future: asyncio.Future) -> None:
+        """Retrieve the outcome of a command nobody awaits (avoids warnings)."""
+        if not future.cancelled() and future.exception() is not None:
+            _LOGGER.debug("Background command failed: %s", future.exception())
+
+    def _record_firmware_version(self, version: str | None) -> None:
+        """Store a newly read firmware version and notify listeners."""
+        if not version or version == self._firmware_version:
+            return
+        self._firmware_version = version
+        _LOGGER.debug("Triad AMS firmware version: %s", version)
+        for cb in list(self._firmware_listeners):
+            try:
+                cb(version)
+            except Exception:
+                _LOGGER.exception("Error in firmware listener")
 
     def add_availability_listener(
         self, callback: Callable[[bool], None]
@@ -225,6 +303,7 @@ class TriadCoordinator:
 
                 # Execute
                 await self._ensure_connection()
+                self._maybe_queue_firmware_query()
                 result = await cmd.op(self._conn)
                 self._last_send_time = asyncio.get_running_loop().time()
                 if not cmd.future.done():

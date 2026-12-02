@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -383,6 +384,18 @@ class TriadAmsMediaPlayer(MediaPlayerEntity, RestoreEntity):
             "manufacturer": "Triad",
             "model": "Audio Matrix",
         }
+        # Model identifier as configured (e.g. "AMS8")
+        entry_data = getattr(entry, "data", None)
+        model_id = entry_data.get("model") if isinstance(entry_data, Mapping) else None
+        if isinstance(model_id, str) and model_id:
+            self._attr_device_info["model_id"] = model_id
+        # Firmware version, when the coordinator has already read it. Later
+        # answers are written to the device registry by the entry setup.
+        firmware = getattr(
+            getattr(output, "coordinator", None), "firmware_version", None
+        )
+        if isinstance(firmware, str) and firmware:
+            self._attr_device_info["sw_version"] = firmware
 
     # ---- Optional linked upstream media attribute proxying ----
     def _current_linked_entity_id(self) -> str | None:
