@@ -31,7 +31,8 @@ _LOGGER = logging.getLogger(__name__)
 
 # Read-only firmware version query. The frame really is five bytes: the length
 # byte says 03 but only two payload bytes follow (vendor quirk, confirmed in
-# packet captures). See docs/PROTOCOL.md.
+# packet captures). Do not "fix" it by appending F5: a live AMS-8 on V1.05.74
+# rejects FF 55 03 06 65 F5 with "Command error". See docs/PROTOCOL.md.
 FIRMWARE_QUERY = bytes.fromhex("FF55030665")
 # A reply line that is the answer to the firmware query, for example
 # "Fw version : V1.05.74". Anchored at the start of the line so it can never
@@ -483,7 +484,11 @@ class TriadConnection:
 
         Reads frames until a firmware version line arrives or
         FIRMWARE_QUERY_TIMEOUT passes; unsolicited events, empty frames and
-        unrelated text in between are read past. Purely informational, so
+        unrelated text in between are read past. The reply is slow (about
+        4.7 s on an AMS-8 with V1.05.74), and the connection lock is held for
+        the whole wait: no other command is written to this connection until
+        the reply has been read or the wait has run out, so the reply cannot
+        be interleaved with another command's answer. Purely informational, so
         this never tears down the connection: "command error", an unparseable
         reply and no reply at all are logged at debug level and reported as
         None. A reply that arrives after the wait is still recorded, by

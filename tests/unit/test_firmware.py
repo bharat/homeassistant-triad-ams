@@ -7,6 +7,12 @@ late "Fw version : V1.05.74" line was then read as the next command's answer,
 which dropped the connection on every cycle. These tests model that with a
 fake amplifier feeding a real asyncio.StreamReader, so the late reply goes
 through the real framing, padding and flush code.
+
+A probe of that amplifier (2026-12-02) then measured the reply at about 4.7 s
+after the query. The query now waits 8 s with the command queue held, so it
+normally reads its own reply; the slow-reply tests run the real timings on a
+fake clock. The late-reply tests stay: absorbing the line wherever it turns
+up is the second line of defence.
 """
 
 import asyncio
@@ -33,7 +39,11 @@ from custom_components.triad_ams.connection import (
     parse_firmware_version,
     split_firmware_lines,
 )
-from custom_components.triad_ams.const import CLEAN_EXCHANGES_TO_SKIP_DRAIN, DOMAIN
+from custom_components.triad_ams.const import (
+    CLEAN_EXCHANGES_TO_SKIP_DRAIN,
+    DOMAIN,
+    FIRMWARE_QUERY_TIMEOUT,
+)
 from custom_components.triad_ams.coordinator import (
     TriadCoordinator,
     TriadCoordinatorConfig,
@@ -47,6 +57,46 @@ FIRMWARE_LINE = "Fw version : V1.05.74"
 VERSION = "V1.05.74"
 # Patched firmware query wait (seconds); late replies arrive after it.
 QUERY_WAIT = 0.2
+# Reply delay measured on a live AMS-8, firmware V1.05.74 (seconds).
+AMS8_REPLY_DELAY = 4.7
+
+
+@contextlib.contextmanager
+def fake_clock() -> Generator[None]:
+    """
+    Run the event loop on a fake clock, so long waits take no real time.
+
+    Whenever the loop would block waiting for its next timer, the clock jumps
+    straight to that timer instead. Only for tests without real sockets (the
+    fake amplifier feeds a StreamReader in memory).
+    """
+    loop = asyncio.get_running_loop()
+    selector = loop._selector  # type: ignore[attr-defined]
+    real_select = selector.select
+    now = loop.time()
+
+    def _time() -> float:
+        return now
+
+    def _select(timeout: float | None = None) -> list[Any]:
+        nonlocal now
+        events = real_select(0)
+        if not events and timeout:
+            now += timeout
+        return events
+
+    with patch.object(loop, "time", _time), patch.object(selector, "select", _select):
+        yield
+
+
+@contextlib.contextmanager
+def real_query_timing() -> Generator[None]:
+    """Undo fast_timing for the query: the shipped wait, on a fake clock."""
+    with (
+        patch(f"{CONN}.FIRMWARE_QUERY_TIMEOUT", FIRMWARE_QUERY_TIMEOUT),
+        fake_clock(),
+    ):
+        yield
 
 
 def single_nul(text: str) -> bytes:
@@ -96,6 +146,8 @@ class FakeAmp:
         self.firmware_text = FIRMWARE_LINE
         self.frame = frame
         self.sent: list[bytes] = []
+        # Loop time of each write, parallel to ``sent``.
+        self.sent_at: list[float] = []
         self.close_calls = 0
         self._held = False
 
@@ -123,6 +175,7 @@ class FakeAmp:
         """Receive a command and feed whatever the plan says."""
         data = bytes(data)
         self.sent.append(data)
+        self.sent_at.append(asyncio.get_running_loop().time())
         plan = self.firmware_plan
         if data == FIRMWARE_QUERY:
             if plan == "on_time":
@@ -315,6 +368,35 @@ class TestFirmwareQuery:
         conn, seen = connect(amp)
         assert await conn.get_firmware_version() == VERSION
         assert seen == [VERSION]
+
+    def test_wait_leaves_margin_over_the_measured_delay(self) -> None:
+        """The shipped wait covers the measured AMS-8 delay with room to spare."""
+        assert FIRMWARE_QUERY_TIMEOUT - AMS8_REPLY_DELAY >= 3.0
+
+    @pytest.mark.parametrize("delay", [AMS8_REPLY_DELAY, FIRMWARE_QUERY_TIMEOUT - 0.5])
+    @pytest.mark.parametrize("frame", FRAMINGS)
+    async def test_ams8_reply_delay_is_read_by_the_query(
+        self, frame: Callable[[str], bytes], delay: float
+    ) -> None:
+        """With the shipped wait, a reply after ~4.7 s is the query's own."""
+        amp = FakeAmp(delay, frame)
+        conn, seen = connect(amp)
+        loop = asyncio.get_running_loop()
+        with real_query_timing():
+            start = loop.time()
+            query = asyncio.create_task(conn.get_firmware_version())
+            await asyncio.sleep(1.0)
+            # A command issued while the query waits must not be written
+            # until the query is done (the connection lock is held).
+            volume = asyncio.create_task(conn.get_output_volume(3))
+            assert await query == VERSION
+            answered_at = loop.time()
+            assert await volume == pytest.approx(0x23 / 100)
+        assert delay <= answered_at - start < delay + 0.5
+        assert amp.sent == [FIRMWARE_QUERY, bytes.fromhex("FF5504031EF502")]
+        assert amp.sent_at[1] >= answered_at
+        assert seen == [VERSION]
+        assert_still_connected(conn, amp)
 
     async def test_reads_past_events_and_noise_until_the_reply(self) -> None:
         """AudioSense events, empty frames and stray text do not end the wait."""
@@ -642,6 +724,97 @@ class TestCoordinatorWithLateReply:
             assert availability == []
             assert coord.is_available is True
             assert amp.firmware_queries == 1
+
+    @pytest.mark.parametrize("delay", [AMS8_REPLY_DELAY, FIRMWARE_QUERY_TIMEOUT - 0.5])
+    async def test_slow_reply_is_read_by_the_query_with_the_queue_held(
+        self, delay: float
+    ) -> None:
+        """
+        The measured AMS-8 timing with the shipped wait, on a fake clock.
+
+        The query reads its own reply after ~4.7 s. Commands issued in the
+        meantime stay queued, are sent only after the reply has been read,
+        and each gets its own answer.
+        """
+        amp = FakeAmp(delay)
+        loop = asyncio.get_running_loop()
+        returned: list[str | None] = []
+        version_at: list[float] = []
+        with real_query_timing():
+            async with running_coordinator(amp) as (
+                coord,
+                conn,
+                availability,
+                versions,
+            ):
+                real_query = conn.get_firmware_version
+
+                async def _spy() -> str | None:
+                    returned.append(await real_query())
+                    return returned[-1]
+
+                coord.add_firmware_listener(lambda _v: version_at.append(loop.time()))
+                with patch.object(conn, "get_firmware_version", _spy):
+                    # The first success queues the query (once per start).
+                    assert await coord.get_output_volume(1) == pytest.approx(0x21 / 100)
+                    # These arrive while the query is waiting for its reply.
+                    results = await asyncio.gather(
+                        coord.get_output_volume(2),
+                        coord.get_output_mute(3),
+                        coord.get_output_source(4),
+                        coord.get_output_volume(5),
+                    )
+                    await coord._queue.join()
+
+                assert results[0] == pytest.approx(0x22 / 100)
+                assert results[1] is False
+                assert results[2] == 4
+                assert results[3] == pytest.approx(0x25 / 100)
+
+                # The query itself returned the version; nothing was absorbed
+                # by another command.
+                assert returned == [VERSION]
+                assert versions == [VERSION]
+                assert coord.firmware_version == VERSION
+
+                # Nothing was written between the query and its reply.
+                assert amp.sent.index(FIRMWARE_QUERY) == 1
+                assert len(amp.sent) == 6
+                query_at = amp.sent_at[1]
+                assert len(version_at) == 1
+                assert delay <= version_at[0] - query_at < delay + 0.5
+                assert amp.sent_at[2] >= version_at[0]
+
+                assert amp.firmware_queries == 1
+                assert conn.connect_count == 1
+                assert amp.close_calls == 0
+                assert availability == []
+                assert coord.is_available is True
+
+    async def test_silent_amp_holds_the_queue_for_the_wait_once(self) -> None:
+        """No reply at all: the queue is held for the shipped wait, one time."""
+        amp = FakeAmp("never")
+        with real_query_timing():
+            async with running_coordinator(amp) as (
+                coord,
+                conn,
+                availability,
+                versions,
+            ):
+                assert await coord.get_output_volume(1) == pytest.approx(0x21 / 100)
+                assert await coord.get_output_volume(2) == pytest.approx(0x22 / 100)
+                held = amp.sent_at[2] - amp.sent_at[1]
+                assert FIRMWARE_QUERY_TIMEOUT <= held < FIRMWARE_QUERY_TIMEOUT + 0.5
+
+                # Later commands are not held up again.
+                assert await coord.get_output_volume(3) == pytest.approx(0x23 / 100)
+                await coord._queue.join()
+                assert amp.sent_at[3] - amp.sent_at[2] < 1.0
+                assert amp.firmware_queries == 1
+                assert versions == []
+                assert conn.connect_count == 1
+                assert amp.close_calls == 0
+                assert availability == []
 
     async def test_reply_instead_of_next_answer_never_reconnects(self) -> None:
         """Even if a command loses its reply to the late line, nothing drops."""

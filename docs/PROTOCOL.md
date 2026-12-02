@@ -119,7 +119,7 @@ Linkwitz-Riley 12/24/48 dB/Oct.
 | --- | --- | --- |
 | Reboot | `FF 55 03 06 B4 00` | `Reboot Command` |
 | Factory reset (not exposed) | `FF 55 02 0B B0` | `Factory Reset Command` |
-| Firmware version | `FF 55 03 06 65` | `Fw version : V1.0054` |
+| Firmware version | `FF 55 03 06 65` | `Fw version : V1.0054`. Slow: about 4.7 s on an AMS-8 with V1.05.74. With a trailing `F5` (`FF 55 03 06 65 F5`) that firmware answers `Command error` at once. A late reply can surface on another open connection (see below) |
 | MAC address | `FF 55 03 08 80 F5` | `Get MAC Add 00:0F:FF:xx:xx:xx` |
 | Power status | `FF 55 03 01 01 F5` | `Get Power status : Working` |
 | Power on / off | `FF 55 02 01 01 / 02` | (off requires physical reboot!) |
@@ -128,29 +128,41 @@ The firmware version query really is a five-byte frame: the length byte
 says `03` but only two payload bytes (`06 65`) follow. This is a vendor
 quirk confirmed in the packet captures, not a truncated capture.
 
-Reply timing is not reliable. An AMS-16 on V1.0054 answers at once, but an
-AMS-8 on V1.05.74 was observed answering (`Fw version : V1.05.74`) more than
-2 seconds after the query, by which time the next command had been sent, so
-the reply arrived where that command's answer was expected. Whether that
-firmware is simply slow, or holds the reply until more bytes arrive (the
-length byte does promise one more byte than the frame carries), is not yet
-known.
+Do not append `F5` to make the length byte come out right: a live AMS-8 on
+V1.05.74 answers the six-byte `FF 55 03 06 65 F5` with `Command error`
+immediately (probe run 2026-12-02).
 
-The integration therefore treats the reply as something that can turn up
-anywhere:
+The reply is slow on some firmware. An AMS-16 on V1.0054 answers at once,
+but a live AMS-8 on V1.05.74 took about 4.7 seconds to send
+`Fw version : V1.05.74` (probe run 2026-12-02). Nothing else happened on the
+connection in between, so the amplifier is simply slow: it is not holding
+the reply back until more bytes arrive.
+
+The reply is not tied to the socket that asked. If the asking connection is
+closed before the reply is ready, the amplifier delivers it on another open
+connection instead, where it turns up unannounced in the middle of that
+client's traffic. Any client that keeps a connection open can therefore see
+a `Fw version` line it never asked for.
+
+The integration handles this in two layers:
 
 - The query is sent once per Home Assistant start (or integration reload),
   after the first command has succeeded, in the background through the paced
-  command queue. It is not repeated on a reconnect.
-- The query waits up to 5 seconds for a line starting with `Fw version`,
-  reading past unsolicited events and unrelated frames. `command error`, an
-  unparseable reply or no reply leaves the version unset. None of those close
-  the connection or mark the device unavailable.
-- Every other command recognises a `Fw version` line in its response stream
-  (as its own frame, bundled with the real reply, or flushed as stale bytes
-  before a send), records the version from it, skips it, and goes on to read
-  its own reply. So a late reply is still reported and never desynchronises
-  the command that happens to read it.
+  command queue. It is not repeated on a reconnect, and entity setup does not
+  wait for it.
+- The query waits up to 8 seconds for a line starting with `Fw version`,
+  reading past unsolicited events and unrelated frames. The command queue is
+  held for that time: no other command is written to the connection until
+  the reply has been read or the wait has run out, so the reply cannot be
+  interleaved with another command's answer. `command error`, an unparseable
+  reply or no reply leaves the version unset. None of those close the
+  connection or mark the device unavailable.
+- As a second line of defence, every other command recognises a `Fw version`
+  line in its response stream (as its own frame, bundled with the real
+  reply, or flushed as stale bytes before a send), records the version from
+  it, skips it, and goes on to read its own reply. So a reply that arrives
+  after the wait, or one meant for another connection, is still reported and
+  never desynchronises the command that happens to read it.
 
 The parsed version (`V` followed by digits and dots) is stored as the
 device's `sw_version`.

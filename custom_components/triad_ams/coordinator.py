@@ -166,13 +166,20 @@ class TriadCoordinator:
         Called by the worker after a command has succeeded, so the connection
         is known to work. The query is appended to the normal paced queue: it
         runs in the background behind whatever is already waiting and nothing
-        awaits it.
+        awaits it, so entity setup never waits for it.
+
+        While the query runs, the single worker is busy with it, so every
+        other command stays in the queue until the reply has been read or
+        FIRMWARE_QUERY_TIMEOUT has passed. That is on purpose: an AMS-8 on
+        V1.05.74 takes about 4.7 s to answer, and keeping the connection
+        silent meanwhile is what lets the query read its own reply instead
+        of leaving it for the next command.
 
         It is deliberately NOT repeated on a reconnect. The firmware version
         cannot change without the amplifier restarting, and the query is the
-        one frame whose reply timing is unreliable (an AMS-8 on V1.05.74
-        answers late). Sending it once per start means that even a firmware
-        that reacts badly to it can disturb the connection at most one time,
+        one frame with a slow reply. Sending it once per start means the
+        queue is held up at most one time, and that even a firmware that
+        reacts badly to the query can disturb the connection only once,
         instead of on every reconnect in a loop.
         """
         if self._firmware_query_queued:

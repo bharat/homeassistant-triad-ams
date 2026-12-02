@@ -72,6 +72,11 @@ class TriadAmsSimulator:
         self._late_tasks: set[asyncio.Task] = set()
         # Number of firmware version queries received (all connections)
         self.firmware_queries = 0
+        # Every command received, with the loop time it arrived, and the loop
+        # time the delayed firmware reply was written (None until then).
+        # Tests use these to prove the client stayed silent while it waited.
+        self.command_log: list[tuple[float, bytes]] = []
+        self.firmware_reply_sent_at: float | None = None
         # Number of client connections accepted (reconnect detection)
         self.connections = 0
 
@@ -173,6 +178,7 @@ class TriadAmsSimulator:
         """Send the firmware reply on its own after firmware_delay seconds."""
         await asyncio.sleep(self.firmware_delay)
         with contextlib.suppress(OSError):
+            self.firmware_reply_sent_at = asyncio.get_running_loop().time()
             writer.write(self._frame(self.firmware_response or " "))
             await writer.drain()
 
@@ -417,6 +423,7 @@ class TriadAmsSimulator:
 
     def _process_command(self, command: bytes) -> str:
         """Process a command and return response using dispatcher pattern."""
+        self.command_log.append((asyncio.get_running_loop().time(), bytes(command)))
         if len(command) < 5:
             return "command error"
 

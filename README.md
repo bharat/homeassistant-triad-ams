@@ -35,6 +35,7 @@ Features
 - Firmware version on the device page
   - Reads the amplifier firmware version (for example `V1.05.74`) once per Home Assistant start and shows it under Settings > Devices; it is also included in the diagnostics download
   - Read-only and optional: if a firmware revision does not answer the query, the field is simply left empty. A late answer is still picked up, and never disturbs other commands
+  - Some amplifiers take about 5 seconds to answer (measured on an AMS-8 with firmware `V1.05.74`). The integration waits up to 8 seconds, and other commands queue behind the query for that time, so the first command or two after a start can be slow to take effect
 - Safe device handling
   - Serialized command writes
   - Trigger zone on when the first output is routed; off when the last output disconnects

@@ -6,6 +6,10 @@ simulator. They model the live AMS-8 failure (firmware V1.05.74), where the
 reply to the query arrives only after the query stopped waiting, and prove
 that the next command still gets its own answer, nothing reconnects, the
 device never goes unavailable, and the version is still recorded.
+
+A later probe of the same amplifier measured the reply at about 4.7 s. The
+query now waits 8 s, holding the command queue, so it normally reads its own
+reply; the late-reply cases stay as the second line of defence.
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ from unittest.mock import patch
 
 import pytest
 
+from custom_components.triad_ams.connection import FIRMWARE_QUERY
 from custom_components.triad_ams.coordinator import (
     TriadCoordinator,
     TriadCoordinatorConfig,
@@ -66,10 +71,11 @@ async def _stack(
     firmware_response: str | None = "Fw version : V1.05.74",
     firmware_delay: float = 0.0,
     frame_size: int | None = None,
+    query_wait: float = QUERY_WAIT,
 ) -> AsyncGenerator[_Stack]:
     """Run a started coordinator against a simulator with the given firmware."""
     with patch(
-        "custom_components.triad_ams.connection.FIRMWARE_QUERY_TIMEOUT", QUERY_WAIT
+        "custom_components.triad_ams.connection.FIRMWARE_QUERY_TIMEOUT", query_wait
     ):
         async with triad_ams_simulator(frame_size=frame_size) as (
             simulator,
@@ -116,6 +122,64 @@ class TestFirmwareVersionIntegration:
 
             assert stack.coordinator.firmware_version == VERSION
             assert stack.versions == [VERSION]
+            stack.assert_never_disturbed()
+
+    @pytest.mark.parametrize("frame_size", FRAME_SIZES)
+    async def test_slow_reply_read_by_the_query_with_the_queue_held(
+        self, frame_size: int | None
+    ) -> None:
+        """
+        The measured AMS-8 timing, scaled 1:10: reply at 0.47 s, wait 0.8 s.
+
+        The query reads its own reply, and the commands queued behind it are
+        not sent until it has, so nothing is interleaved with the reply.
+        """
+        delay = 0.47
+        async with _stack(
+            mode="delayed",
+            firmware_delay=delay,
+            frame_size=frame_size,
+            query_wait=0.8,
+        ) as stack:
+            coordinator = stack.coordinator
+            simulator = stack.simulator
+            returned: list[str | None] = []
+            real_query = coordinator._conn.get_firmware_version
+
+            async def _spy() -> str | None:
+                returned.append(await real_query())
+                return returned[-1]
+
+            with patch.object(coordinator._conn, "get_firmware_version", _spy):
+                # The first success queues the query; these wait behind it.
+                assert await coordinator.get_output_volume(1) == pytest.approx(0.1)
+                results = await asyncio.gather(
+                    coordinator.get_output_volume(2),
+                    coordinator.get_output_mute(3),
+                    coordinator.get_output_source(4),
+                    coordinator.get_output_volume(5),
+                )
+                await coordinator._queue.join()
+            assert results[0] == pytest.approx(0.2)
+            assert results[1] is False
+            assert results[2] is None
+            assert results[3] == pytest.approx(0.5)
+
+            # The query itself returned the version (not the late-reply path).
+            assert returned == [VERSION]
+            assert coordinator.firmware_version == VERSION
+            assert stack.versions == [VERSION]
+
+            # Nothing reached the amplifier between the query and its reply.
+            commands = [command for _at, command in simulator.command_log]
+            index = commands.index(FIRMWARE_QUERY)
+            assert index == 1
+            assert len(commands) == 6
+            query_at = simulator.command_log[index][0]
+            reply_at = simulator.firmware_reply_sent_at
+            assert reply_at is not None
+            assert reply_at - query_at >= delay
+            assert simulator.command_log[index + 1][0] >= reply_at
             stack.assert_never_disturbed()
 
     @pytest.mark.parametrize("frame_size", FRAME_SIZES)
