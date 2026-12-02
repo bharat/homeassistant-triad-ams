@@ -11,6 +11,11 @@ CONNECTION_TIMEOUT = 5.0  # Timeout for connection operations (seconds)
 SHUTDOWN_TIMEOUT = 1.0  # Timeout for graceful shutdown of workers (seconds)
 DEVICE_COMMAND_DELAY = 0.1  # Delay between command send and response read (seconds)
 POST_CONNECT_DELAY = 0.2  # Delay after establishing connection (seconds)
+# Max wait for the optional firmware version reply (seconds). An AMS-8 on
+# V1.05.74 had not answered after 2 s, so wait as long as a normal read does.
+# The query runs once per Home Assistant start, so a firmware that never
+# answers stalls the command queue for this long exactly once.
+FIRMWARE_QUERY_TIMEOUT = 5.0
 BUFFER_DRAIN_TIMEOUT = 0.05  # Max wait when draining padding/stale bytes (seconds)
 # Consecutive clean exchanges (no padding drained, no stale bytes flushed)
 # before a connection decides the firmware uses single-NUL framing and stops

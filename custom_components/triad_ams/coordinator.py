@@ -95,6 +95,18 @@ class TriadCoordinator:
         )
         # Track input link unsubscribe functions for cleanup
         self._input_link_unsubs: list[Callable[[], None]] = []
+        # Firmware version reported by the device (None until a query succeeds)
+        self._firmware_version: str | None = None
+        self._firmware_listeners: list[Callable[[str], None]] = []
+        # True once the firmware query has been queued. It is sent a single
+        # time per coordinator (one Home Assistant start or entry reload),
+        # never again on a reconnect: see _maybe_queue_firmware_query.
+        self._firmware_query_queued: bool = False
+        # The amplifier may answer the query late, in the middle of another
+        # command's exchange; the connection reports the version from there.
+        set_listener = getattr(self._conn, "set_firmware_listener", None)
+        if callable(set_listener):
+            set_listener(self._record_firmware_version)
 
     @property
     def input_link_unsubs(self) -> list[Callable[[], None]]:
@@ -125,6 +137,94 @@ class TriadCoordinator:
     def is_available(self) -> bool:
         """Return True if the coordinator is available (connected to device)."""
         return self._available
+
+    @property
+    def firmware_version(self) -> str | None:
+        """Return the device firmware version (e.g. "V1.05.74"), if known."""
+        return self._firmware_version
+
+    def add_firmware_listener(
+        self, callback: Callable[[str], None]
+    ) -> Callable[[], None]:
+        """
+        Register a callback invoked when the firmware version becomes known.
+
+        Returns an unsubscribe function.
+        """
+        self._firmware_listeners.append(callback)
+
+        def _unsub() -> None:
+            with contextlib.suppress(ValueError):
+                self._firmware_listeners.remove(callback)
+
+        return _unsub
+
+    def _maybe_queue_firmware_query(self) -> None:
+        """
+        Queue the read-only firmware query, once per coordinator lifetime.
+
+        Called by the worker after a command has succeeded, so the connection
+        is known to work. The query is appended to the normal paced queue: it
+        runs in the background behind whatever is already waiting and nothing
+        awaits it.
+
+        It is deliberately NOT repeated on a reconnect. The firmware version
+        cannot change without the amplifier restarting, and the query is the
+        one frame whose reply timing is unreliable (an AMS-8 on V1.05.74
+        answers late). Sending it once per start means that even a firmware
+        that reacts badly to it can disturb the connection at most one time,
+        instead of on every reconnect in a loop.
+        """
+        if self._firmware_query_queued:
+            return
+        if not isinstance(getattr(self._conn, "connect_count", None), int):
+            # Not a connection that supports the query (test doubles).
+            return
+        self._firmware_query_queued = True
+
+        async def _op(c: TriadConnection) -> None:
+            try:
+                version = await c.get_firmware_version()
+            except (OSError, asyncio.IncompleteReadError, TransientDeviceError) as exc:
+                # An informational query must never be the reason the worker
+                # drops the connection or marks the device unavailable. If
+                # the transport really is dead, the next real command finds
+                # out and takes the normal reconnect path.
+                _LOGGER.debug("Firmware version query failed: %s", exc)
+                return
+            self._record_firmware_version(version)
+
+        future: asyncio.Future = asyncio.get_running_loop().create_future()
+        future.add_done_callback(self._discard_background_result)
+        self._queue.put_nowait(_Command(op=_op, future=future))
+
+    @staticmethod
+    def _discard_background_result(future: asyncio.Future) -> None:
+        """Retrieve the outcome of a command nobody awaits (avoids warnings)."""
+        if not future.cancelled() and future.exception() is not None:
+            _LOGGER.debug("Background command failed: %s", future.exception())
+
+    def _record_firmware_version(self, version: object) -> None:
+        """
+        Store a newly read firmware version and notify listeners, once.
+
+        Reached from the query's own result and from the connection when a
+        late reply is read by another command; a repeat of the known version
+        is ignored, so listeners hear about each version a single time.
+        """
+        if (
+            not isinstance(version, str)
+            or not version
+            or version == self._firmware_version
+        ):
+            return
+        self._firmware_version = version
+        _LOGGER.debug("Triad AMS firmware version: %s", version)
+        for cb in list(self._firmware_listeners):
+            try:
+                cb(version)
+            except Exception:
+                _LOGGER.exception("Error in firmware listener")
 
     def add_availability_listener(
         self, callback: Callable[[bool], None]
@@ -229,6 +329,7 @@ class TriadCoordinator:
                 self._last_send_time = asyncio.get_running_loop().time()
                 if not cmd.future.done():
                     cmd.future.set_result(result)
+                self._maybe_queue_firmware_query()
             except asyncio.CancelledError:
                 # Coordinator is shutting down; don't treat as a network failure.
                 if not cmd.future.done():

@@ -9,6 +9,7 @@ import contextlib
 import logging
 import re
 import socket
+from collections.abc import Callable
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
@@ -19,6 +20,7 @@ from .const import (
     CLEAN_EXCHANGES_TO_SKIP_DRAIN,
     CONNECTION_TIMEOUT,
     DEVICE_COMMAND_DELAY,
+    FIRMWARE_QUERY_TIMEOUT,
     POST_CONNECT_DELAY,
     VOLUME_STEPS,
 )
@@ -26,6 +28,62 @@ from .exceptions import TransientDeviceError
 from .volume_lut import step_for_db
 
 _LOGGER = logging.getLogger(__name__)
+
+# Read-only firmware version query. The frame really is five bytes: the length
+# byte says 03 but only two payload bytes follow (vendor quirk, confirmed in
+# packet captures). See docs/PROTOCOL.md.
+FIRMWARE_QUERY = bytes.fromhex("FF55030665")
+# A reply line that is the answer to the firmware query, for example
+# "Fw version : V1.05.74". Anchored at the start of the line so it can never
+# match the reply of any other command (none of them start with these words).
+_FIRMWARE_LINE_RE = re.compile(r"^\s*(?:Fw|Firmware)\s*version\b", re.IGNORECASE)
+# Tolerant parse: the word "version", then a "V" followed by digits and dots.
+_FIRMWARE_VERSION_RE = re.compile(
+    r"version\b.*?\b(V\d+(?:\.\d+)*)", re.IGNORECASE | re.DOTALL
+)
+# Unsolicited AudioSense event; some firmware appends a literal "$".
+_AUDIOSENSE_RE = re.compile(
+    r"^AudioSense:Input\[\d+\]\s*:\s*(0|1)\s*\$?\s*$", re.IGNORECASE
+)
+_COMMAND_ERROR_RE = re.compile(r"^command\s+error$", re.IGNORECASE)
+# Upper bound on firmware-only frames one command will skip, and on unrelated
+# frames the firmware query will read past, so neither loop can spin forever.
+_MAX_FIRMWARE_SKIPS = 4
+_MAX_FIRMWARE_QUERY_FRAMES = 8
+
+
+def parse_firmware_version(text: str) -> str | None:
+    """
+    Extract the firmware version (e.g. "V1.05.74") from a device reply.
+
+    Returns None when the reply does not look like a firmware version answer.
+    """
+    match = _FIRMWARE_VERSION_RE.search(text)
+    if match is None:
+        return None
+    version = match.group(1)
+    return "V" + version[1:]
+
+
+def split_firmware_lines(text: str) -> tuple[list[str], str]:
+    """
+    Separate firmware version lines from the rest of a reply.
+
+    Returns the lines that are a firmware version answer and the remaining
+    text (other lines joined with newlines, possibly empty). Only lines that
+    start with "Fw version" / "Firmware version" are taken out, so the reply
+    of any other command passes through untouched.
+    """
+    firmware: list[str] = []
+    other: list[str] = []
+    for line in re.split(r"[\r\n]+", text):
+        if _FIRMWARE_LINE_RE.search(line):
+            firmware.append(line.strip())
+        else:
+            other.append(line)
+    if not firmware:
+        return [], text
+    return firmware, "\n".join(other).strip()
 
 
 class TriadConnection:
@@ -49,6 +107,15 @@ class TriadConnection:
         # not pay their timeouts on every command.
         self._padding_seen: bool = False
         self._clean_exchanges: int = 0
+        # Number of connections opened so far (diagnostic; tests use it to
+        # prove that nothing reconnected).
+        self.connect_count: int = 0
+        # Firmware version seen on the wire (None until a reply is parsed),
+        # and an optional callback told about each parsed version. The reply
+        # can turn up late, in the middle of another command's exchange, so
+        # it is recorded wherever it is read rather than only by the query.
+        self.firmware_version: str | None = None
+        self._firmware_listener: Callable[[str], None] | None = None
 
     def _log_protocol(self, msg: str, *args: object) -> None:
         """Emit protocol logs when enabled via options."""
@@ -58,6 +125,35 @@ class TriadConnection:
     def set_protocol_debug(self, *, enabled: bool) -> None:
         """Enable or disable protocol-level logging."""
         self._protocol_debug = enabled
+
+    def set_firmware_listener(self, listener: Callable[[str], None] | None) -> None:
+        """Set the callback told about a firmware version read off the wire."""
+        self._firmware_listener = listener
+
+    def _absorb_firmware_lines(self, text: str) -> tuple[bool, str]:
+        """
+        Take firmware version lines out of a reply and record the version.
+
+        Returns (found, remainder). ``found`` is True when at least one line
+        was a firmware version answer; ``remainder`` is the reply without
+        those lines. Never raises: a late firmware reply must not be able to
+        break whichever command happens to read it.
+        """
+        lines, remainder = split_firmware_lines(text)
+        if not lines:
+            return False, text
+        for line in lines:
+            version = parse_firmware_version(line)
+            if version is None:
+                _LOGGER.debug("Could not parse firmware version from: %s", line)
+                continue
+            self.firmware_version = version
+            if self._firmware_listener is not None:
+                try:
+                    self._firmware_listener(version)
+                except Exception:
+                    _LOGGER.exception("Error in firmware version listener")
+        return True, remainder
 
     def _reset_framing_state(self) -> None:
         """Forget learned framing so the next connection re-learns from scratch."""
@@ -97,6 +193,7 @@ class TriadConnection:
         self._log_protocol("connect(): begin to %s:%s", self.host, self.port)
         self._reset_framing_state()
         self._reader, self._writer = await asyncio.open_connection(self.host, self.port)
+        self.connect_count += 1
         self._log_protocol("connect(): connected to %s:%s", self.host, self.port)
         # Some devices need a short delay after connect before accepting commands
         await asyncio.sleep(POST_CONNECT_DELAY)
@@ -152,15 +249,19 @@ class TriadConnection:
         # Add a very small delay for device tolerance
         await asyncio.sleep(DEVICE_COMMAND_DELAY)
 
-    async def _read_response_bytes(self, reader: "StreamReader") -> bytes:
+    async def _read_response_bytes(
+        self, reader: "StreamReader", *, read_timeout: float | None = None
+    ) -> bytes:
         """Read response bytes from the connection."""
+        if read_timeout is None:
+            read_timeout = CONNECTION_TIMEOUT
         # Check connection state before reading - if closed, fail immediately
         if self._reader is None or self._writer is None:
             msg = "Connection closed"
             raise OSError(msg)
         try:
             response = await asyncio.wait_for(
-                reader.readuntil(b"\x00"), timeout=CONNECTION_TIMEOUT
+                reader.readuntil(b"\x00"), timeout=read_timeout
             )
         except (
             asyncio.CancelledError,
@@ -266,6 +367,11 @@ class TriadConnection:
                 "Flushed stale buffered bytes before send: %s",
                 self._summarize_bytes(bytes(stale)),
             )
+            # A late firmware version reply that arrived while the connection
+            # was idle ends up here: keep the version, drop the bytes.
+            self._absorb_firmware_lines(
+                bytes(stale).replace(b"\x00", b"\n").decode(errors="replace")
+            )
 
     def _validate_response(
         self, text: str, _expect: str | None, command: bytes
@@ -277,7 +383,7 @@ class TriadConnection:
         # also seen on volume / source queries). Treat these as transient
         # *application-layer* failures — propagate to the caller without
         # tearing down the socket. See issue #102.
-        if text == "" or re.search(r"^command\s+error$", text, re.IGNORECASE):
+        if text == "" or _COMMAND_ERROR_RE.search(text):
             _LOGGER.debug(
                 "Device returned error/empty response for command: %s",
                 command.hex(),
@@ -285,12 +391,28 @@ class TriadConnection:
             msg = "Triad command error or empty response"
             raise TransientDeviceError(msg)
 
+    async def _read_response_text(
+        self, reader: "StreamReader", *, read_timeout: float | None = None
+    ) -> str:
+        """Read one response frame and return its decoded, stripped text."""
+        response = await self._read_response_bytes(reader, read_timeout=read_timeout)
+        text = response.decode(errors="replace").strip("\x00").strip()
+        self._log_protocol("RX text=%s", self._summarize_text(text))
+        return text
+
     async def _send_command(self, command: bytes, *, expect: str | None = None) -> str:
         """
         Send a command and return the response string.
 
         Adds a small inter-command delay, logs raw traffic, and applies a
         reasonable timeout to reads.
+
+        A firmware version line ("Fw version : V1.05.74") is never this
+        command's answer: the amplifier can send it long after the firmware
+        query gave up waiting. Such lines are recorded and skipped, and the
+        command goes on to read its own reply. If that reply then never
+        arrives, TransientDeviceError is raised (socket left open) instead of
+        a timeout, so a late firmware reply cannot cause a reconnect.
         """
         self._log_protocol("_send_command(): waiting for lock")
         async with self._lock:
@@ -301,37 +423,108 @@ class TriadConnection:
             reader = cast("asyncio.StreamReader", self._reader)
             await self._flush_stale_buffer(reader)
             await self._write_command_bytes(writer, command)
-            response = await self._read_response_bytes(reader)
-            text = response.decode(errors="replace").strip("\x00").strip()
-            self._log_protocol("RX text=%s", self._summarize_text(text))
-            # Evaluate the first (and only) frame. If it doesn't match the
-            # expected pattern, allow exactly one skip for an unsolicited
-            # AudioSense event, then re-evaluate the next frame.
+            # The firmware query itself (sent raw) keeps its own answer.
+            absorb = bytes(command) != FIRMWARE_QUERY
+            firmware_skips = 0
+            audiosense_skipped = False
+            while True:
+                try:
+                    text = await self._read_response_text(reader)
+                except TimeoutError:
+                    if not firmware_skips:
+                        raise
+                    # Only a late firmware reply came back. Fail this one
+                    # command softly and make the next ones flush first.
+                    self._clean_exchanges = 0
+                    msg = "No reply after a late firmware version reply"
+                    raise TransientDeviceError(msg) from None
+                if absorb:
+                    found, text = self._absorb_firmware_lines(text)
+                    if found:
+                        firmware_skips += 1
+                        self._log_protocol("Skipped late firmware version reply")
+                        if not text and firmware_skips <= _MAX_FIRMWARE_SKIPS:
+                            continue
+                # If the frame doesn't match the expected pattern, allow
+                # exactly one skip for an unsolicited AudioSense event, then
+                # re-evaluate the next frame.
+                if (
+                    expect is not None
+                    and text
+                    and not audiosense_skipped
+                    and not re.search(expect, text, re.IGNORECASE)
+                    and _AUDIOSENSE_RE.search(text)
+                ):
+                    audiosense_skipped = True
+                    self._log_protocol(
+                        "Skipping unsolicited AudioSense event: %s", text
+                    )
+                    continue
+                break
+            # After the optional skips, if still not matching -> error
             if (
                 expect is not None
                 and text
                 and not re.search(expect, text, re.IGNORECASE)
             ):
-                if re.search(
-                    # Some firmware appends a literal "$" to AudioSense events.
-                    r"^AudioSense:Input\[\d+\]\s*:\s*(0|1)\s*\$?\s*$",
-                    text,
-                    re.IGNORECASE,
-                ):
-                    self._log_protocol(
-                        "Skipping unsolicited AudioSense event: %s", text
-                    )
-                    response = await self._read_response_bytes(reader)
-                    text = response.decode(errors="replace").strip("\x00").strip()
-                    self._log_protocol("RX text=%s", self._summarize_text(text))
-                # After optional skip, if still not matching -> error
-                if text and not re.search(expect, text, re.IGNORECASE):
-                    _LOGGER.warning("Unexpected response: %s", text)
-                    self.close_nowait()
-                    err_msg = "Unexpected response from device"
-                    raise OSError(err_msg)
+                _LOGGER.warning("Unexpected response: %s", text)
+                self.close_nowait()
+                err_msg = "Unexpected response from device"
+                raise OSError(err_msg)
             self._validate_response(text, expect, command)
             return text
+
+    async def get_firmware_version(self) -> str | None:
+        """
+        Return the firmware version string (e.g. "V1.05.74"), or None.
+
+        Command: FF 55 03 06 65 (read-only)
+        Response: "Fw version : V1.05.74"
+
+        Reads frames until a firmware version line arrives or
+        FIRMWARE_QUERY_TIMEOUT passes; unsolicited events, empty frames and
+        unrelated text in between are read past. Purely informational, so
+        this never tears down the connection: "command error", an unparseable
+        reply and no reply at all are logged at debug level and reported as
+        None. A reply that arrives after the wait is still recorded, by
+        whichever command reads it (see _send_command). Only a genuine
+        transport failure (reset, EOF) propagates.
+        """
+        async with self._lock:
+            await self._ensure_connection_for_send()
+            writer = cast("asyncio.StreamWriter", self._writer)
+            reader = cast("asyncio.StreamReader", self._reader)
+            await self._flush_stale_buffer(reader)
+            await self._write_command_bytes(writer, FIRMWARE_QUERY)
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + FIRMWARE_QUERY_TIMEOUT
+            reason = "no reply before timeout"
+            for _ in range(_MAX_FIRMWARE_QUERY_FRAMES):
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    break
+                try:
+                    text = await self._read_response_text(
+                        reader, read_timeout=remaining
+                    )
+                except TimeoutError:
+                    break
+                found, _rest = self._absorb_firmware_lines(text)
+                if found:
+                    version = parse_firmware_version(text)
+                    if version is not None:
+                        return version
+                    reason = f"unparseable reply: {self._summarize_text(text)}"
+                    break
+                if _COMMAND_ERROR_RE.search(text):
+                    reason = "command error"
+                    break
+                reason = f"unrelated reply: {self._summarize_text(text)}"
+            # The reply may still be on its way. Forget the learned "clean
+            # framing" state so the next commands flush stale bytes first.
+            self._clean_exchanges = 0
+            _LOGGER.debug("Firmware version query not answered: %s", reason)
+            return None
 
     async def send_raw(self, command: bytes) -> str:
         """

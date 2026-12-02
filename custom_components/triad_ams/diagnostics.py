@@ -43,6 +43,12 @@ def _get_coordinator_attrs(
     return host, port, outputs
 
 
+def _get_firmware_version(coordinator: Any) -> str | None:
+    """Get the firmware version from the coordinator (real or mock)."""
+    version = getattr(coordinator, "firmware_version", None)
+    return version if isinstance(version, str) else None
+
+
 def _get_outputs_data(outputs: Any) -> list[dict[str, Any]]:
     """Get output states data from outputs collection."""
     if outputs is None:
@@ -92,6 +98,7 @@ async def async_get_config_entry_diagnostics(
             "port": port,
             "input_count": coordinator.input_count,
             "available": coordinator.is_available,
+            "firmware_version": _get_firmware_version(coordinator),
         }
         diagnostics_data["outputs"] = _get_outputs_data(outputs)
 

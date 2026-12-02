@@ -124,6 +124,37 @@ Linkwitz-Riley 12/24/48 dB/Oct.
 | Power status | `FF 55 03 01 01 F5` | `Get Power status : Working` |
 | Power on / off | `FF 55 02 01 01 / 02` | (off requires physical reboot!) |
 
+The firmware version query really is a five-byte frame: the length byte
+says `03` but only two payload bytes (`06 65`) follow. This is a vendor
+quirk confirmed in the packet captures, not a truncated capture.
+
+Reply timing is not reliable. An AMS-16 on V1.0054 answers at once, but an
+AMS-8 on V1.05.74 was observed answering (`Fw version : V1.05.74`) more than
+2 seconds after the query, by which time the next command had been sent, so
+the reply arrived where that command's answer was expected. Whether that
+firmware is simply slow, or holds the reply until more bytes arrive (the
+length byte does promise one more byte than the frame carries), is not yet
+known.
+
+The integration therefore treats the reply as something that can turn up
+anywhere:
+
+- The query is sent once per Home Assistant start (or integration reload),
+  after the first command has succeeded, in the background through the paced
+  command queue. It is not repeated on a reconnect.
+- The query waits up to 5 seconds for a line starting with `Fw version`,
+  reading past unsolicited events and unrelated frames. `command error`, an
+  unparseable reply or no reply leaves the version unset. None of those close
+  the connection or mark the device unavailable.
+- Every other command recognises a `Fw version` line in its response stream
+  (as its own frame, bundled with the real reply, or flushed as stale bytes
+  before a send), records the version from it, skips it, and goes on to read
+  its own reply. So a late reply is still reported and never desynchronises
+  the command that happens to read it.
+
+The parsed version (`V` followed by digits and dots) is stored as the
+device's `sw_version`.
+
 ## Timing notes (observed)
 
 - Minimum inter-command delay: 25 ms (the integration uses 150 ms).
