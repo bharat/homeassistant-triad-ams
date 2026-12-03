@@ -18,3 +18,14 @@ class TransientDeviceError(Exception):
 
     Background: https://github.com/bharat/homeassistant-triad-ams/issues/102
     """
+
+
+class SoftReadTimeoutError(TransientDeviceError):
+    """
+    Timeout waiting for a reply on a soft-fail informational/DSP read.
+
+    Subclasses `TransientDeviceError` so the coordinator worker keeps the
+    socket open and does not flap device availability, while allowing the
+    background DSP sync to stop immediately on a silent firmware instead of
+    waiting out every remaining read.
+    """

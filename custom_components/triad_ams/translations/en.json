@@ -1,55 +1,96 @@
 {
-    "config": {
-        "abort": {
-            "no_devices_found": "No devices found on the network",
-            "single_instance_allowed": "Already configured. Only a single configuration possible."
-        },
-        "step": {
-            "confirm": {
-                "description": "Do you want to start setup?"
-            }
-        }
+  "config": {
+    "abort": {
+      "no_devices_found": "No devices found on the network",
+      "single_instance_allowed": "Already configured. Only a single configuration possible."
     },
-    "options": {
-        "step": {
-            "init": {
-                "title": "Triad AMS options",
-                "description": "Choose active outputs and inputs, optional input links, and a per-output maximum volume. The maximum volume caps volume commands sent from Home Assistant (100% = no limit); volume changed from a keypad is still reported as-is."
-            }
-        }
-    },
-    "exceptions": {
-        "input_entity_not_linked": {
-            "message": "Input entity {input_entity_id} is not linked in integration options"
-        },
-        "input_not_active": {
-            "message": "Input {input} is not active"
-        }
-    },
-    "services": {
-        "turn_on_with_source": {
-            "name": "Turn on with Source",
-            "description": "Turn on the Triad AMS zone and set the input source to that of another media player entity.",
-            "fields": {
-                "input_entity_id": {
-                    "name": "Input Entity ID",
-                    "description": "The media player entity to use as the input source."
-                }
-            }
-        },
-        "set_route": {
-            "name": "Set Route",
-            "description": "Route a physical Triad AMS input to a physical Triad AMS output by index. Use input 0 to disconnect the output.",
-            "fields": {
-                "output": {
-                    "name": "Output",
-                    "description": "The output channel index (1-based)."
-                },
-                "input": {
-                    "name": "Input",
-                    "description": "The input channel index (1-based), or 0 to disconnect the output."
-                }
-            }
-        }
+    "step": {
+      "confirm": {
+        "description": "Do you want to start setup?"
+      }
     }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Triad AMS options",
+        "description": "Choose active outputs and inputs, optional input links, and a per-output maximum volume. The maximum volume caps volume commands sent from Home Assistant (100% = no limit); volume changed from a keypad is still reported as-is."
+      }
+    }
+  },
+  "entity": {
+    "number": {
+      "eq_band": {
+        "name": "{output} EQ {band} \u00b7 {freq}"
+      },
+      "bass": {
+        "name": "{output} Bass"
+      },
+      "treble": {
+        "name": "{output} Treble"
+      },
+      "balance": {
+        "name": "{output} Balance"
+      },
+      "max_volume": {
+        "name": "{output} Hardware Max Volume"
+      },
+      "input_gain": {
+        "name": "{input} Gain"
+      }
+    },
+    "select": {
+      "output_mode": {
+        "name": "{output} Output Mode",
+        "state": {
+          "stereo": "Stereo",
+          "mono": "Mono"
+        }
+      }
+    },
+    "switch": {
+      "loudness": {
+        "name": "{output} Loudness"
+      }
+    },
+    "button": {
+      "reset_eq": {
+        "name": "{output} Reset EQ"
+      }
+    }
+  },
+  "exceptions": {
+    "input_entity_not_linked": {
+      "message": "Input entity {input_entity_id} is not linked in integration options"
+    },
+    "input_not_active": {
+      "message": "Input {input} is not active"
+    }
+  },
+  "services": {
+    "turn_on_with_source": {
+      "name": "Turn on with Source",
+      "description": "Turn on the Triad AMS zone and set the input source to that of another media player entity.",
+      "fields": {
+        "input_entity_id": {
+          "name": "Input Entity ID",
+          "description": "The media player entity to use as the input source."
+        }
+      }
+    },
+    "set_route": {
+      "name": "Set Route",
+      "description": "Route a physical Triad AMS input to a physical Triad AMS output by index. Use input 0 to disconnect the output.",
+      "fields": {
+        "output": {
+          "name": "Output",
+          "description": "The output channel index (1-based)."
+        },
+        "input": {
+          "name": "Input",
+          "description": "The input channel index (1-based), or 0 to disconnect the output."
+        }
+      }
+    }
+  }
 }

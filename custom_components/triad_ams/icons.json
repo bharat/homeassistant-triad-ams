@@ -1,4 +1,45 @@
 {
+  "entity": {
+    "number": {
+      "eq_band": {
+        "default": "mdi:equalizer"
+      },
+      "bass": {
+        "default": "mdi:tune-vertical"
+      },
+      "treble": {
+        "default": "mdi:tune-vertical"
+      },
+      "balance": {
+        "default": "mdi:scale-balance"
+      },
+      "max_volume": {
+        "default": "mdi:volume-high"
+      },
+      "input_gain": {
+        "default": "mdi:tune"
+      }
+    },
+    "select": {
+      "output_mode": {
+        "default": "mdi:speaker-multiple",
+        "state": {
+          "stereo": "mdi:speaker-multiple",
+          "mono": "mdi:speaker"
+        }
+      }
+    },
+    "switch": {
+      "loudness": {
+        "default": "mdi:ear-hearing"
+      }
+    },
+    "button": {
+      "reset_eq": {
+        "default": "mdi:restore"
+      }
+    }
+  },
   "services": {
     "turn_on_with_source": {
       "service": "mdi:power"

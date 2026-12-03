@@ -73,6 +73,30 @@ Notes
 - In Options, each output has an optional maximum volume (percentage, default 100% = no limit). It caps volume commands sent from Home Assistant; if the volume is raised above the cap from a keypad, the entity reports the actual volume and exposes the cap as a `max_volume` attribute
 - The device model selected during initial setup determines the number of available inputs and outputs
 
+DSP & EQ Controls
+-----------------
+For active outputs and inputs, the integration also exposes DSP controls under each device's **Configuration** section (`EntityCategory.CONFIG`, so they do not clutter auto-generated dashboards):
+
+- **Enabled by default (Configuration):** per-output **Bass**, **Treble**, **Balance** (`±12 dB`, `0.5 dB` steps), and **Loudness** toggle.
+- **Disabled by default (enable individually in the entity registry):**
+  - Per-output **5-band EQ** gain sliders (`±12 dB`, `0.5 dB` steps), labeled with each band's center frequency read from the amplifier.
+  - Per-input **Gain** trims (`±12 dB`, `0.5 dB` steps).
+  - Per-output **Output Mode** (`Stereo` / `Mono`). Note: selecting `Stereo` or `Mono` sends the legacy `FF 55` `0x10`/`0x11` opcodes, which can override a newer DSP output mode (such as 2.1) configured directly on the amplifier.
+  - Per-output **Hardware Max Volume** (`1–100%`, opcode `0x1F`).
+  - Per-output **Reset EQ** button.
+
+### Reset EQ warning
+**Reset EQ** is disabled by default because a single press immediately overwrites the amplifier's stored 5-band EQ gains, Bass, Treble, and Balance for that output to `0.0 dB`. If an installer calibrated the room directly on the Triad AMS, Home Assistant cannot restore the previous calibration once overwritten. Keep **Reset EQ** disabled unless you explicitly want one-press flattening.
+
+### Hardware Max Volume vs. Options maximum volume (`output_max_volumes`)
+The integration provides two distinct volume caps:
+
+- **Options per-output maximum volume (`output_max_volumes`, software cap):** Enforced only inside Home Assistant. Volume commands sent from HA are capped at this percentage, while physical keypads or other controllers can still raise the zone higher (HA reports the actual volume and exposes the software cap as `max_volume`).
+- **Hardware Max Volume entity (`number`, disabled by default):** Writes directly to the Triad amplifier's hardware ceiling (`0x1F`). The amplifier enforces this ceiling across *all* control sources (Home Assistant, keypads, Control4, etc.).
+- **Which wins:** The **lower of the two limits** caps volume commands sent from Home Assistant. Hardware Max Volume always acts as the absolute upper bound on the amplifier itself (including for keypads).
+
+Note: Firmware variants that return Max Volume in raw hex rather than dB report the Hardware Max Volume entity as `unknown` on initial read rather than guessing a percentage; once you set a value from Home Assistant, Home Assistant's state restore will continue showing that last stored value across restarts.
+
 Services
 --------
 - `triad_ams.turn_on_with_source` — entity service on a Triad AMS `media_player`. Takes an `input_entity_id` of another HA `media_player`; the integration looks up which Triad input is linked to that entity and routes it to the target zone. Best when both ends of the action are HA entities (the upstream source has a media_player and you want the zone to mirror it).

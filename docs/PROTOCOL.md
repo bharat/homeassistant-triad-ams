@@ -88,6 +88,22 @@ Output DSP modes: `0` = DSP Bypass Stereo, `1` = Stereo, `2` = Mono,
 
 Gets use `FF 56 04 03 <op> F5 out`.
 
+### 5-band room EQ (AMS8 v1, FF 55)
+
+Verified live on Triad AMS-8 (firmware V1.05.74). Each band (1–5) uses a
+single-byte opcode in group `0x03`:
+
+| Parameter | Opcodes (Bands 1–5) | Set | Get | Integration status |
+| --- | --- | --- | --- | --- |
+| Center frequency | `0x20`–`0x24` | `FF 55 04 03 <op> out val` | `FF 55 04 03 <op> F5 out` | Read (entity labels) |
+| Band gain (±12 dB) | `0x25`–`0x29` | `FF 55 04 03 <op> out val` | `FF 55 04 03 <op> F5 out` | Implemented |
+| Band Q | `0x2A`–`0x2E` | `FF 55 04 03 <op> out val` | `FF 55 04 03 <op> F5 out` | Documented only (not implemented) |
+| Output group | `0x32` | — | `FF 55 04 03 32 F5 out` | Documented only (not implemented) |
+
+Band gains use the same `(dB + 12) * 2` encoding (`0x00`–`0x30`, `0x18` = 0 dB,
+0.5 dB steps) as Bass, Treble, Balance, and Input Gain. Balance queries answer
+`Bal Center`, `Bal L <n>`, or `Bal R <n>`.
+
 ### 12-band room EQ (new)
 
 Sub-opcode = `(band - 1) * 0x10 + offset`, band 1–12, offset `0` =

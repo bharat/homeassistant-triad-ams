@@ -6,6 +6,17 @@ DOMAIN = "triad_ams"
 
 VOLUME_STEPS = 0x64  # Device expects 0..0x64 (0..100) for volume-related values
 
+# DSP / EQ protocol constants (FF 55)
+DSP_DB_MIN = -12.0
+DSP_DB_MAX = 12.0
+DSP_DB_STEP = 0.5
+DSP_DB_MAX_WIRE = 0x30  # 0x00 = -12.0 dB, 0x18 = 0.0 dB, 0x30 = +12.0 dB
+DSP_MAX_VOLUME_MIN = 1
+EQ_BAND_COUNT = 5
+EQ_BAND_FREQ_BASE_OP = 0x20  # 0x20..0x24 -> Band 1..5 Freq
+EQ_BAND_GAIN_BASE_OP = 0x25  # 0x25..0x29 -> Band 1..5 Gain
+DSP_STARTUP_SYNC_DELAY = 1.5  # Seconds before initial background DSP read
+
 # Connection and timeout constants
 CONNECTION_TIMEOUT = 5.0  # Timeout for connection operations (seconds)
 SHUTDOWN_TIMEOUT = 1.0  # Timeout for graceful shutdown of workers (seconds)
