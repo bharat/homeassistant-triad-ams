@@ -23,7 +23,7 @@ from .const import DOMAIN
 from .coordinator import TriadCoordinator, TriadCoordinatorConfig
 from .coordinator import TriadCoordinator as TriadCoordinatorType
 
-PLATFORMS = ["media_player"]
+PLATFORMS = ["media_player", "number", "select", "switch", "button"]
 
 SERVICE_TURN_ON_WITH_SOURCE = "turn_on_with_source"
 SERVICE_SET_PROTOCOL_DEBUG = "set_protocol_debug"
@@ -230,6 +230,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     # Cover the case where the answer arrived before the device was registered.
     _async_set_device_firmware(hass, entry, coordinator.firmware_version)
+    coordinator.schedule_dsp_sync(
+        entry.options.get("active_outputs", []),
+        entry.options.get("active_inputs", []),
+        hass=hass,
+        entry=entry,
+    )
 
     # Set up repair issues (Gold requirement)
     await repairs.async_setup_entry(hass, entry)

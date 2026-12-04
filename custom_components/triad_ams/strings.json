@@ -18,6 +18,47 @@
       }
     }
   },
+  "entity": {
+    "number": {
+      "eq_band": {
+        "name": "{output} EQ {band} \u00b7 {freq}"
+      },
+      "bass": {
+        "name": "{output} Bass"
+      },
+      "treble": {
+        "name": "{output} Treble"
+      },
+      "balance": {
+        "name": "{output} Balance"
+      },
+      "max_volume": {
+        "name": "{output} Hardware Max Volume"
+      },
+      "input_gain": {
+        "name": "{input} Gain"
+      }
+    },
+    "select": {
+      "output_mode": {
+        "name": "{output} Output Mode",
+        "state": {
+          "stereo": "Stereo",
+          "mono": "Mono"
+        }
+      }
+    },
+    "switch": {
+      "loudness": {
+        "name": "{output} Loudness"
+      }
+    },
+    "button": {
+      "reset_eq": {
+        "name": "{output} Reset EQ"
+      }
+    }
+  },
   "exceptions": {
     "input_entity_not_linked": {
       "message": "Input entity {input_entity_id} is not linked in integration options"
