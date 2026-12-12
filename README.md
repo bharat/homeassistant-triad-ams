@@ -38,7 +38,7 @@ Features
   - Some amplifiers take about 5 seconds to answer (measured on an AMS-8 with firmware `V1.05.74`). The integration waits up to 8 seconds, and other commands queue behind the query for that time, so the first command or two after a start can be slow to take effect
 - Safe device handling
   - Serialized command writes
-  - Trigger zone on when the first output is routed; off when the last output disconnects
+  - Trigger zone on every time an output is routed (so an amplifier whose trigger was switched off elsewhere comes back on); off when the last output disconnects
   - Remembers and restores the last input when a zone is turned back on
 
 Installation (HACS)
