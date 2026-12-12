@@ -519,20 +519,21 @@ class TriadCoordinator:
         Route output to input and update zone active set.
 
         This enqueues a single operation that performs the device routing and
-        then updates the coordinator's zone set. If the output makes the zone
-        transition from empty -> non-empty, the trigger zone ON command is
-        issued on the same connection to preserve sequencing.
+        then updates the coordinator's zone set. The trigger zone ON command is
+        then issued on the same connection, to preserve sequencing, every time
+        an output is routed, not only when the zone goes from empty to used:
+        the cached set can count the zone as used while the device's trigger
+        is off (another controller switched it off, or the amplifier lost
+        power), and only a fresh ON brings the amplifier back. Repeating it is
+        harmless on the device.
         """
 
         async def _op(c: TriadConnection) -> None:  # type: ignore[name-defined]
             await c.set_output_to_input(output_channel, input_channel)
             # Compute zone and add this output to the active set
             zone = self._zone_for_output(output_channel)
-            active = self._zone_active_outputs.setdefault(zone, set())
-            was_empty = len(active) == 0
-            active.add(output_channel)
-            if was_empty and len(active) == 1:
-                await c.set_trigger_zone(zone=zone, on=True)
+            self._zone_active_outputs.setdefault(zone, set()).add(output_channel)
+            await c.set_trigger_zone(zone=zone, on=True)
 
         await self._execute(_op)
 

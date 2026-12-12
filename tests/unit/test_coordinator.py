@@ -2,7 +2,7 @@
 
 import asyncio
 import contextlib
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 import pytest
 
@@ -476,6 +476,27 @@ class TestTriadCoordinatorZoneManagement:
 
         # Should turn on zone 1
         mock_connection.set_trigger_zone.assert_called_with(zone=1, on=True)
+        await coordinator.stop()
+
+    @pytest.mark.asyncio
+    async def test_zone_trigger_on_every_route(
+        self, coordinator: TriadCoordinator, mock_connection: MagicMock
+    ) -> None:
+        """Trigger zone ON is sent again when its zone is already in use."""
+        await coordinator.start()
+        # Output 1 makes zone 1 used; output 2 joins a zone already used.
+        await coordinator.set_output_to_input(1, 2)
+        await coordinator.set_output_to_input(2, 7)
+        # Output 2 routed again, as when a zone is switched to another source.
+        await coordinator.set_output_to_input(2, 3)
+
+        # The device's trigger may have gone off behind the cached set's back
+        # (another controller, a power cut): every route switches it on again.
+        assert mock_connection.set_trigger_zone.call_args_list == [
+            call(zone=1, on=True),
+            call(zone=1, on=True),
+            call(zone=1, on=True),
+        ]
         await coordinator.stop()
 
     @pytest.mark.asyncio
