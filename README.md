@@ -41,6 +41,12 @@ Features
   - Trigger zone on every time an output is routed (so an amplifier whose trigger was switched off elsewhere comes back on); off when the last output disconnects
   - Remembers and restores the last input when a zone is turned back on
 
+Screenshots
+-----------
+The device page for an AMS8: each zone is a media player showing what its linked input is playing (here, a Sonos), with its tone and loudness controls underneath.
+
+<img src="https://raw.githubusercontent.com/bharat/homeassistant-triad-ams/main/assets/device-page.webp" alt="Triad AMS device page with zone media players and DSP controls" width="700" />
+
 Installation (HACS)
 -------------------
 This integration is available directly in HACS under the Integration category.
