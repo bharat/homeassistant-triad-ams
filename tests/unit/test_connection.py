@@ -1,12 +1,17 @@
 """Unit tests for TriadConnection."""
 
 import asyncio
+import logging
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from custom_components.triad_ams.connection import TriadConnection
+from custom_components.triad_ams.connection import (
+    _MAX_AUDIOSENSE_SKIPS,
+    TriadConnection,
+    split_audiosense_lines,
+)
 from custom_components.triad_ams.const import CLEAN_EXCHANGES_TO_SKIP_DRAIN
 from custom_components.triad_ams.exceptions import TransientDeviceError
 from tests.conftest import create_async_mock_method
@@ -1037,3 +1042,191 @@ class TestTriadConnectionTriggerZone:
         await connection.set_trigger_zone(zone=5, on=True)
         written = mock_stream_writer.write.call_args[0][0]
         assert written[5] == 2  # Zone 3 (0-based)
+
+
+class _StreamAmp:
+    """Writer double that feeds canned bytes into a real StreamReader."""
+
+    def __init__(self, reply: bytes) -> None:
+        """Create the fake; ``reply`` is fed each time a command is written."""
+        self.reader = asyncio.StreamReader()
+        self.reply = reply
+        self.sent: list[bytes] = []
+        self.closed = False
+
+    def write(self, data: bytes) -> None:
+        """Record the command and feed the reply."""
+        self.sent.append(bytes(data))
+        self.reader.feed_data(self.reply)
+
+    async def drain(self) -> None:
+        """Do nothing; writes are instantaneous."""
+
+    def close(self) -> None:
+        """Record the close."""
+        self.closed = True
+
+    def get_extra_info(self, _name: str) -> None:
+        """Report no underlying socket."""
+
+
+def _stream_conn(amp: _StreamAmp, *, learned: bool = True) -> TriadConnection:
+    """Return a connection wired to ``amp``, optionally past framing learning."""
+    conn = TriadConnection("192.168.1.100", 52000, protocol_debug=True)
+    conn._reader = amp.reader
+    conn._writer = amp  # type: ignore[assignment]
+    if learned:
+        # Single-NUL framing already learned: the timed stale-buffer flush
+        # before each send is skipped, as on a long-lived connection.
+        conn._clean_exchanges = CLEAN_EXCHANGES_TO_SKIP_DRAIN
+    return conn
+
+
+@pytest.fixture
+def fast_timing() -> Any:
+    """Shrink the protocol delays so real-stream tests run quickly."""
+    base = "custom_components.triad_ams.connection"
+    with (
+        patch(f"{base}.DEVICE_COMMAND_DELAY", 0),
+        patch(f"{base}.BUFFER_DRAIN_TIMEOUT", 0.01),
+        patch(f"{base}.CONNECTION_TIMEOUT", 0.2),
+    ):
+        yield
+
+
+@pytest.mark.usefixtures("fast_timing")
+class TestAudioSenseDiscard:
+    """Unsolicited AudioSense pushes never displace a reply (issue #204)."""
+
+    def test_split_audiosense_lines(self) -> None:
+        """Pushes are separated from the reply; other text is untouched."""
+        assert split_audiosense_lines("Get Out[1] Volume : 0x20") == (
+            [],
+            "Get Out[1] Volume : 0x20",
+        )
+        assert split_audiosense_lines(
+            "AudioSense:Input[2]: 1\r\nGet Out[1] Volume : 0x20\r\n"
+            "audiosense:input[3] : 0$"
+        ) == (
+            ["AudioSense:Input[2]: 1", "audiosense:input[3] : 0$"],
+            "Get Out[1] Volume : 0x20",
+        )
+        assert split_audiosense_lines("AudioSense:Input[2]: 1") == (
+            ["AudioSense:Input[2]: 1"],
+            "",
+        )
+
+    async def test_pushes_queued_while_idle_do_not_break_volume_refresh(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """
+        The production failure: two pushes buffered ahead of a volume reply.
+
+        On a connection that has learned single-NUL framing nothing flushes
+        the buffer before a send, so pushes that arrived while idle are read
+        first. The old code skipped one, then failed on the second with
+        "Unexpected response: AudioSense:Input[2]: 1" and dropped the socket.
+        """
+        amp = _StreamAmp(b"Get Out[1] Volume : 0x32\x00")
+        conn = _stream_conn(amp)
+        amp.reader.feed_data(b"AudioSense:Input[2]: 0\x00AudioSense:Input[2]: 1\x00")
+        with caplog.at_level(logging.DEBUG):
+            assert await conn.get_output_volume(1) == 0.5
+        assert amp.closed is False
+        assert conn._writer is amp
+        assert "Unexpected response" not in caplog.text
+        skipped = [
+            r.getMessage()
+            for r in caplog.records
+            if "Skipping unsolicited AudioSense event" in r.getMessage()
+        ]
+        assert skipped == [
+            "Skipping unsolicited AudioSense event: AudioSense:Input[2]: 0",
+            "Skipping unsolicited AudioSense event: AudioSense:Input[2]: 1",
+        ]
+        assert all(r.levelno == logging.DEBUG for r in caplog.records)
+
+    async def test_consecutive_pushes_up_to_the_bound_are_discarded(self) -> None:
+        """Exactly _MAX_AUDIOSENSE_SKIPS push frames in a row are tolerated."""
+        pushes = b"".join(
+            f"AudioSense:Input[{n}] : 1\x00".encode()
+            for n in range(1, _MAX_AUDIOSENSE_SKIPS + 1)
+        )
+        amp = _StreamAmp(pushes + b"Get Out[1] Mute status : mute\x00")
+        conn = _stream_conn(amp)
+        assert await conn.get_output_mute(1) is True
+        assert amp.closed is False
+
+    async def test_bound_exceeded_is_an_unexpected_response(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """One push frame past the bound drops the connection as before."""
+        pushes = b"AudioSense:Input[4]: 1\x00" * (_MAX_AUDIOSENSE_SKIPS + 1)
+        amp = _StreamAmp(pushes + b"Get Out[1] Volume : 0x32\x00")
+        conn = _stream_conn(amp)
+        with pytest.raises(OSError, match="Unexpected response from device"):
+            await conn.get_output_volume(1)
+        assert "Unexpected response: AudioSense:Input[4]: 1" in caplog.text
+        assert amp.closed is True
+        assert conn._writer is None
+
+    async def test_bound_exceeded_with_soft_fail_keeps_the_socket(self) -> None:
+        """A soft_fail command past the bound fails softly, socket left open."""
+        pushes = b"AudioSense:Input[4]: 1\x00" * (_MAX_AUDIOSENSE_SKIPS + 1)
+        amp = _StreamAmp(pushes)
+        conn = _stream_conn(amp)
+        with pytest.raises(TransientDeviceError):
+            await conn.get_output_bass(1)
+        assert amp.closed is False
+        assert conn._writer is amp
+        assert conn._padding_seen is True
+
+    async def test_push_is_discarded_when_expect_is_none(self) -> None:
+        """A raw command (no expect) never gets a push as its answer."""
+        amp = _StreamAmp(
+            b"AudioSense:Input[5]: 0\x00AudioSense:Input[6]: 1\x00Done\x00"
+        )
+        conn = _stream_conn(amp)
+        assert await conn.send_raw(b"\xff\x55\x01\x02") == "Done"
+
+    async def test_bound_applies_when_expect_is_none(self) -> None:
+        """A raw command that only ever sees pushes fails, it is not answered."""
+        amp = _StreamAmp(b"AudioSense:Input[5]: 0\x00" * (_MAX_AUDIOSENSE_SKIPS + 1))
+        conn = _stream_conn(amp)
+        with pytest.raises(OSError, match="Unexpected response from device"):
+            await conn.send_raw(b"\xff\x55\x01\x02")
+
+    async def test_push_sharing_a_frame_with_the_reply_is_stripped(self) -> None:
+        """A push glued to an anchored DSP reply by CR LF leaves the reply."""
+        amp = _StreamAmp(b"AudioSense:Input[2]: 1\r\nGet Out[1] Bass : -2.5\r\n\x00")
+        conn = _stream_conn(amp)
+        assert await conn.get_output_bass(1) == -2.5
+
+    async def test_push_after_the_reply_in_one_frame_is_stripped(self) -> None:
+        """A push trailing the reply inside the frame is removed from it."""
+        amp = _StreamAmp(b"Done\r\nAudioSense:Input[2]: 1\x00")
+        conn = _stream_conn(amp)
+        assert await conn.send_raw(b"\xff\x55\x01\x02") == "Done"
+
+    async def test_push_in_padded_frames_is_discarded(self) -> None:
+        """Pushes in 150-byte NUL-padded frames are discarded too."""
+        push = b"AudioSense:Input[2]: 1\x00".ljust(150, b"\x00")
+        reply = b"Get Out[1] Volume : 0x32\x00".ljust(150, b"\x00")
+        amp = _StreamAmp(push + push + reply)
+        conn = _stream_conn(amp, learned=False)
+        assert await conn.get_output_volume(1) == 0.5
+        assert amp.closed is False
+
+    async def test_only_pushes_then_silence_times_out(self) -> None:
+        """Pushes are not a reply: with nothing after them the read times out."""
+        amp = _StreamAmp(b"AudioSense:Input[2]: 1\x00")
+        conn = _stream_conn(amp)
+        with pytest.raises(TimeoutError):
+            await conn.get_output_volume(1)
+
+    async def test_auto_sense_flag_query_keeps_its_own_answer(self) -> None:
+        """The one query answered in the AudioSense shape is not discarded."""
+        amp = _StreamAmp(b"AudioSense:Input[3]: 1\x00")
+        conn = _stream_conn(amp)
+        reply = await conn.send_raw(bytes.fromhex("FF55040AA0F502"))
+        assert reply == "AudioSense:Input[3]: 1"

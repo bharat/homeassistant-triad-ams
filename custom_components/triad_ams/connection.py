@@ -54,11 +54,23 @@ _FIRMWARE_VERSION_RE = re.compile(
 _AUDIOSENSE_RE = re.compile(
     r"^AudioSense:Input\[\d+\]\s*:\s*(0|1)\s*\$?\s*$", re.IGNORECASE
 )
+# The one query whose own answer has the AudioSense shape: "Get per-input
+# Auto-Sense flag" (FF 55 04 0A A0 F5 <input>). Nothing in the integration
+# sends it, but send_raw() can, and its answer must not be thrown away.
+_AUDIOSENSE_QUERY_PREFIX = bytes.fromhex("FF55040AA0F5")
 _COMMAND_ERROR_RE = re.compile(r"^command\s+error$", re.IGNORECASE)
 # Upper bound on firmware-only frames one command will skip, and on unrelated
 # frames the firmware query will read past, so neither loop can spin forever.
 _MAX_FIRMWARE_SKIPS = 4
 _MAX_FIRMWARE_QUERY_FRAMES = 8
+# Upper bound on frames holding nothing but AudioSense pushes that one command
+# will discard while waiting for its reply. The matrix sends one push per input
+# whose signal state changes, and pushes that arrive while the connection is
+# idle queue up ahead of the next reply, so a handful in a row is normal (a
+# source starting on several inputs at once, or one input flapping). Eight
+# covers that with room to spare while still ending the loop if the device
+# does nothing but stream pushes.
+_MAX_AUDIOSENSE_SKIPS = 8
 
 
 def parse_firmware_version(text: str) -> str | None:
@@ -93,6 +105,26 @@ def split_firmware_lines(text: str) -> tuple[list[str], str]:
     if not firmware:
         return [], text
     return firmware, "\n".join(other).strip()
+
+
+def split_audiosense_lines(text: str) -> tuple[list[str], str]:
+    """
+    Separate unsolicited AudioSense pushes from the rest of a reply.
+
+    Returns the lines that are an "AudioSense:Input[n]: 0|1" push and the
+    remaining text (other lines joined with newlines, possibly empty). A reply
+    without any such line is returned untouched.
+    """
+    pushes: list[str] = []
+    other: list[str] = []
+    for line in re.split(r"[\r\n]+", text):
+        if _AUDIOSENSE_RE.search(line.strip()):
+            pushes.append(line.strip())
+        else:
+            other.append(line)
+    if not pushes:
+        return [], text
+    return pushes, "\n".join(other).strip()
 
 
 class TriadConnection:
@@ -422,6 +454,28 @@ class TriadConnection:
         err_msg = "Unexpected response from device"
         raise OSError(err_msg)
 
+    def _discard_audiosense(
+        self, text: str, *, skips: int, soft_fail: bool
+    ) -> tuple[str, int]:
+        """
+        Take unsolicited AudioSense pushes out of one frame (issue #204).
+
+        Returns (remainder, skips). ``skips`` goes up by one when the frame
+        held nothing but pushes, which tells the caller to read the next
+        frame. Once ``_MAX_AUDIOSENSE_SKIPS`` such frames have been discarded
+        for a command, another one is an unexpected response.
+        """
+        pushes, rest = split_audiosense_lines(text)
+        if not pushes:
+            return text, skips
+        if not rest:
+            if skips >= _MAX_AUDIOSENSE_SKIPS:
+                self._raise_unexpected_response(text, soft_fail=soft_fail)
+            skips += 1
+        for push in pushes:
+            self._log_protocol("Skipping unsolicited AudioSense event: %s", push)
+        return rest, skips
+
     async def _send_command(
         self,
         command: bytes,
@@ -447,6 +501,15 @@ class TriadConnection:
         on timeout) without closing the socket, and pins buffer flushing on
         subsequent exchanges so any late reply is drained before the next
         command.
+
+        Unsolicited "AudioSense:Input[n]: 0|1" pushes are never this command's
+        answer either (issue #204). They are taken out of every frame before
+        reply matching, whether or not ``expect`` is set: a frame holding only
+        pushes is discarded and the next frame is read, and a push sharing a
+        frame with the reply is stripped from it. At most
+        ``_MAX_AUDIOSENSE_SKIPS`` push-only frames are discarded per command;
+        one more is handled as an unexpected response (also when ``expect``
+        is None).
         """
         self._log_protocol("_send_command(): waiting for lock")
         async with self._lock:
@@ -459,8 +522,11 @@ class TriadConnection:
             await self._write_command_bytes(writer, command)
             # The firmware query itself (sent raw) keeps its own answer.
             absorb = bytes(command) != FIRMWARE_QUERY
+            # The per-input auto-sense query is answered in the AudioSense
+            # shape, so its frames are left alone.
+            drop_audiosense = not bytes(command).startswith(_AUDIOSENSE_QUERY_PREFIX)
             firmware_skips = 0
-            audiosense_skipped = False
+            audiosense_skips = 0
             while True:
                 try:
                     text = await self._read_response_text(reader)
@@ -485,21 +551,15 @@ class TriadConnection:
                         self._log_protocol("Skipped late firmware version reply")
                         if not text and firmware_skips <= _MAX_FIRMWARE_SKIPS:
                             continue
-                # If the frame doesn't match the expected pattern, allow
-                # exactly one skip for an unsolicited AudioSense event, then
-                # re-evaluate the next frame.
-                if (
-                    expect is not None
-                    and text
-                    and not audiosense_skipped
-                    and not re.search(expect, text, re.IGNORECASE)
-                    and _AUDIOSENSE_RE.search(text)
-                ):
-                    audiosense_skipped = True
-                    self._log_protocol(
-                        "Skipping unsolicited AudioSense event: %s", text
+                # Unsolicited AudioSense pushes are never the reply: strip
+                # them from the frame, and read on if nothing else was in it.
+                if drop_audiosense:
+                    skipped_before = audiosense_skips
+                    text, audiosense_skips = self._discard_audiosense(
+                        text, skips=audiosense_skips, soft_fail=soft_fail
                     )
-                    continue
+                    if audiosense_skips != skipped_before:
+                        continue
                 break
             # After the optional skips, if still not matching -> error
             if (
