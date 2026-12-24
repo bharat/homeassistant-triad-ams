@@ -11,4 +11,4 @@ pytest-homeassistant-custom-component>=0.13.330
 # habluetooth 10 removed util.recover_adapter, which the Home Assistant test plugin patches.
 habluetooth==9.0.0
 pytest-timeout>=2.4.0
-ruff==0.17.6
+ruff==0.17.7
